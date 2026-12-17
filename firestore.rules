@@ -1,0 +1,98 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signed() { return request.auth != null; }
+    function own(uid) { return signed() && request.auth.uid == uid; }
+    function admin() { return signed() && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'admin'; }
+    function profile() { return get(/databases/$(database)/documents/users/$(request.auth.uid)).data; }
+    function booking(id) { return get(/databases/$(database)/documents/reservations/$(id)).data; }
+    function bookingAfter(id) { return getAfter(/databases/$(database)/documents/reservations/$(id)).data; }
+    function slotAfter(id) { return getAfter(/databases/$(database)/documents/slots/$(id)).data; }
+    function table(id) { return get(/databases/$(database)/documents/tables/$(id)).data; }
+    function food(id) { return get(/databases/$(database)/documents/foods/$(id)).data; }
+    function pad(n) { return (n < 10 ? '0' : '') + string(n); }
+    function bookingKey(d) { return d.tableId + '_' + string(d.year) + '_' + string(d.month) + '_' + string(d.day) + '_' + string(d.hour); }
+    function validBooking(d, id) {
+      return d.keys().hasOnly(['userId','name','tableId','date','year','month','day','hour','guests','startsAt','slotId','status','hasOrders','payment'])
+        && own(d.userId) && d.name == profile().name && d.status == 'pending' && d.hasOrders == false && d.payment == ''
+        && d.tableId is string && d.year is int && d.month is int && d.day is int && d.hour in [11,13,17,19,21]
+        && d.date == string(d.year) + '-' + pad(d.month) + '-' + pad(d.day)
+        && d.startsAt == timestamp.date(d.year,d.month,d.day) + duration.value(d.hour - 7,'h')
+        && d.startsAt > request.time && d.startsAt < request.time + duration.value(15,'d')
+        && d.slotId == bookingKey(d) && d.guests is int && d.guests >= 1 && d.guests <= table(d.tableId).seats && table(d.tableId).active == true
+        && !exists(/databases/$(database)/documents/slots/$(d.slotId))
+        && slotAfter(d.slotId).bookingId == id && slotAfter(d.slotId).tableId == d.tableId && slotAfter(d.slotId).startsAt == d.startsAt;
+    }
+    function cancelled(r,d) {
+      return r.status in ['pending','confirmed'] && r.hasOrders == false && d.status == 'cancelled'
+        && d.diff(r).affectedKeys().hasOnly(['status']) && !existsAfter(/databases/$(database)/documents/slots/$(r.slotId));
+    }
+    match /users/{uid} {
+      allow read: if own(uid) || admin();
+      allow create: if own(uid) && request.resource.data.keys().hasOnly(['name','email','role'])
+        && request.resource.data.role == 'customer' && request.resource.data.email == request.auth.token.email
+        && request.resource.data.name is string && request.resource.data.name.size() > 0 && request.resource.data.name.size() <= 80;
+      allow update: if own(uid) && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name'])
+        && request.resource.data.name is string && request.resource.data.name.size() > 0 && request.resource.data.name.size() <= 80;
+      match /devices/{deviceId} {
+        allow read, delete: if own(uid);
+        allow create, update: if own(uid) && request.resource.data.keys().hasOnly(['token']) && request.resource.data.token is string && request.resource.data.token.size() <= 4096;
+      }
+    }
+    match /foods/{id} {
+      allow read: if signed();
+      allow create, update: if admin() && request.resource.data.keys().hasOnly(['name','category','price','imageUrl','description','available'])
+        && request.resource.data.name is string && request.resource.data.name.size() > 0 && request.resource.data.name.size() <= 150
+        && request.resource.data.category is string && request.resource.data.category.size() > 0 && request.resource.data.category.size() <= 80
+        && request.resource.data.price is int && request.resource.data.price > 0 && request.resource.data.price <= 100000000
+        && request.resource.data.available is bool && request.resource.data.description is string && request.resource.data.description.size() <= 2000
+        && request.resource.data.imageUrl is string && request.resource.data.imageUrl.size() <= 2000 && (request.resource.data.imageUrl == '' || request.resource.data.imageUrl.matches('https://.*'));
+      allow delete: if admin();
+    }
+    match /tables/{id} {
+      allow read: if signed();
+      allow create, update: if admin() && id.matches('[0-9]{2}') && request.resource.data.keys().hasOnly(['seats','active'])
+        && request.resource.data.seats is int && request.resource.data.seats >= 1 && request.resource.data.seats <= 30 && request.resource.data.active is bool;
+    }
+    match /slots/{id} {
+      allow read: if signed();
+      allow create: if signed() && request.resource.data.keys().hasOnly(['bookingId','tableId','startsAt'])
+        && !exists(/databases/$(database)/documents/reservations/$(request.resource.data.bookingId))
+        && own(bookingAfter(request.resource.data.bookingId).userId)
+        && bookingAfter(request.resource.data.bookingId).slotId == id
+        && bookingAfter(request.resource.data.bookingId).tableId == request.resource.data.tableId
+        && bookingAfter(request.resource.data.bookingId).startsAt == request.resource.data.startsAt;
+      allow delete: if (own(booking(resource.data.bookingId).userId) || admin())
+        && booking(resource.data.bookingId).slotId == id && bookingAfter(resource.data.bookingId).status == 'cancelled';
+    }
+    match /reservations/{id} {
+      allow read: if own(resource.data.userId) || admin();
+      allow create: if signed() && validBooking(request.resource.data,id);
+      allow update: if (own(resource.data.userId) || admin()) && cancelled(resource.data, request.resource.data);
+      allow update: if own(resource.data.userId) && resource.data.status in ['confirmed','arrived']
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['hasOrders']) && request.resource.data.hasOrders == true;
+      allow update: if own(resource.data.userId) && resource.data.status == 'arrived' && resource.data.hasOrders == true
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status','payment'])
+        && request.resource.data.status == 'payment_requested' && request.resource.data.payment in ['cash','transfer'];
+      allow update: if admin() && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status'])
+        && ((resource.data.status == 'pending' && request.resource.data.status == 'confirmed')
+          || (resource.data.status == 'confirmed' && request.resource.data.status == 'arrived')
+          || (resource.data.status == 'arrived' && resource.data.hasOrders == false && request.resource.data.status == 'completed')
+          || (resource.data.status == 'payment_requested' && request.resource.data.status == 'completed'));
+    }
+    match /orders/{id} {
+      allow read: if own(resource.data.userId) || admin();
+      allow create: if signed() && request.resource.data.keys().hasOnly(['userId','bookingId','foodId','name','price','quantity','status'])
+        && own(request.resource.data.userId) && request.resource.data.status == 'new'
+        && bookingAfter(request.resource.data.bookingId).userId == request.auth.uid
+        && bookingAfter(request.resource.data.bookingId).status in ['confirmed','arrived'] && bookingAfter(request.resource.data.bookingId).hasOrders == true
+        && food(request.resource.data.foodId).available == true && request.resource.data.name == food(request.resource.data.foodId).name
+        && request.resource.data.price == food(request.resource.data.foodId).price && request.resource.data.quantity is int
+        && request.resource.data.quantity >= 1 && request.resource.data.quantity <= 20;
+      allow update: if admin() && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status'])
+        && ((resource.data.status == 'new' && request.resource.data.status == 'cooking')
+          || (resource.data.status == 'cooking' && request.resource.data.status == 'served')
+          || (resource.data.status in ['served','paid'] && request.resource.data.status == 'paid' && booking(resource.data.bookingId).status == 'payment_requested'));
+    }
+  }
+}
